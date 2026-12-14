@@ -104,9 +104,8 @@ jobs:
   cross-platform:
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-14, windows-latest]
         build_type: [Debug, Release]
     runs-on: ${{ matrix.os }}
     steps:
