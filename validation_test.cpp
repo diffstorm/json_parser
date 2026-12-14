@@ -12,7 +12,11 @@ protected:
 
     void SetUp() override
     {
+#ifdef LARGE_JSON_PATH
+        std::ifstream file(LARGE_JSON_PATH, std::ios::binary);
+#else
         std::ifstream file("../large_json_file.json", std::ios::binary);
+#endif
 
         if(!file.is_open())
         {

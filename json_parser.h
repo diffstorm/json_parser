@@ -38,7 +38,7 @@ extern "C" {
 #ifdef JSON_USE_SIMPLE_WHITESPACE_SKIPPING
 #define IS_WHITESPACE(c) ((c) == ' ' || (c) == '\t' || (c) == '\n' || (c) == '\r')
 #else
-#define IS_WHITESPACE(c) isspace(c)
+#define IS_WHITESPACE(c) isspace((unsigned char)(c))
 #endif
 
 typedef enum
@@ -131,6 +131,11 @@ static int json_parse_value(json_parser_t *parser);
 
 void json_parser_init(json_parser_t *parser, const char *json, size_t length)
 {
+    if(!parser)
+    {
+        return;
+    }
+
     memset(parser, 0, sizeof(*parser));
     parser->json = json;
     parser->length = length;
@@ -147,15 +152,24 @@ void json_parser_init(json_parser_t *parser, const char *json, size_t length)
 
 void json_parser_free(json_parser_t *parser)
 {
-    for(size_t i = 0; i < parser->token_count; i++)
+    if(!parser)
     {
-        if(parser->tokens[i].type == JSON_TOKEN_STRING)
-        {
-            free(parser->tokens[i].value.string);
-        }
+        return;
     }
 
-    free(parser->tokens);
+    if(parser->tokens)
+    {
+        for(size_t i = 0; i < parser->token_count; i++)
+        {
+            if(parser->tokens[i].type == JSON_TOKEN_STRING)
+            {
+                free(parser->tokens[i].value.string);
+            }
+        }
+
+        free(parser->tokens);
+    }
+
     memset(parser, 0, sizeof(*parser));
 }
 
@@ -196,6 +210,9 @@ const char *json_error_string(json_error_t error)
         case JSON_ERROR_ALLOCATION_FAILED:
             return "Memory allocation failed";
 
+        case JSON_ERROR_EMPTY_INPUT:
+            return "Empty input";
+
         default:
             return "Unknown error";
     }
@@ -203,6 +220,16 @@ const char *json_error_string(json_error_t error)
 
 const json_token_t *json_get_tokens(const json_parser_t *parser, size_t *count)
 {
+    if(!parser)
+    {
+        if(count)
+        {
+            *count = 0;
+        }
+
+        return NULL;
+    }
+
     if(count)
     {
         *count = parser->token_count;
@@ -483,31 +510,31 @@ static int json_parse_string(json_parser_t *parser)
 static int json_parse_number(json_parser_t *parser)
 {
     const char *start = parser->json + parser->pos;
+    const char *end_ptr = parser->json + parser->length;
     const char *p = start;
-    int has_sign = 0;
-    int has_integer = 0;
-    int has_fraction = 0;
-    int has_exponent = 0;
 
     // Check optional sign
-    if(*p == '-')
+    if(p < end_ptr && *p == '-')
     {
-        has_sign = 1;
         p++;
     }
 
     // Validate integer part
-    if(*p == '0')
+    if(p < end_ptr && *p == '0')
     {
-        p++;
-        has_integer = 1;
-    }
-    else if(isdigit(*p))
-    {
-        has_integer = 1;
         p++;
 
-        while(isdigit(*p))
+        if(p < end_ptr && (isdigit((unsigned char)*p) || *p == 'x' || *p == 'X'))
+        {
+            json_set_error(parser, JSON_ERROR_INVALID_NUMBER);
+            return -1;
+        }
+    }
+    else if(p < end_ptr && isdigit((unsigned char)*p))
+    {
+        p++;
+
+        while(p < end_ptr && isdigit((unsigned char)*p))
         {
             p++;
         }
@@ -519,55 +546,77 @@ static int json_parse_number(json_parser_t *parser)
     }
 
     // Validate fractional part
-    if(*p == '.')
+    if(p < end_ptr && *p == '.')
     {
         p++;
 
-        if(!isdigit(*p))
+        if(p >= end_ptr || !isdigit((unsigned char)*p))
         {
             json_set_error(parser, JSON_ERROR_INVALID_NUMBER);
             return -1;
         }
 
-        has_fraction = 1;
         p++;
 
-        while(isdigit(*p))
+        while(p < end_ptr && isdigit((unsigned char)*p))
         {
             p++;
         }
     }
 
     // Validate exponent part
-    if(*p == 'e' || *p == 'E')
+    if(p < end_ptr && (*p == 'e' || *p == 'E'))
     {
         p++;
 
-        if(*p == '+' || *p == '-')
+        if(p < end_ptr && (*p == '+' || *p == '-'))
         {
             p++;
         }
 
-        if(!isdigit(*p))
+        if(p >= end_ptr || !isdigit((unsigned char)*p))
         {
             json_set_error(parser, JSON_ERROR_INVALID_NUMBER);
             return -1;
         }
 
-        has_exponent = 1;
         p++;
 
-        while(isdigit(*p))
+        while(p < end_ptr && isdigit((unsigned char)*p))
         {
             p++;
         }
     }
 
-    // Verify the entire number was parsed correctly
-    char *end;
-    double num = strtod(start, &end);
+    // Parse bounded NUL-terminated copy so non-NUL-terminated buffers are safe
+    size_t num_len = (size_t)(p - start);
+    char stack_buf[128];
+    char *num_buf = stack_buf;
 
-    if(end != p)
+    if(num_len >= sizeof(stack_buf))
+    {
+        num_buf = malloc(num_len + 1);
+
+        if(!num_buf)
+        {
+            json_set_error(parser, JSON_ERROR_ALLOCATION_FAILED);
+            return -1;
+        }
+    }
+
+    memcpy(num_buf, start, num_len);
+    num_buf[num_len] = '\0';
+
+    char *end = NULL;
+    double num = strtod(num_buf, &end);
+    int parsed_ok = (end == num_buf + num_len);
+
+    if(num_buf != stack_buf)
+    {
+        free(num_buf);
+    }
+
+    if(!parsed_ok)
     {
         json_set_error(parser, JSON_ERROR_INVALID_NUMBER);
         return -1;
@@ -581,7 +630,7 @@ static int json_parse_number(json_parser_t *parser)
     json_token_t *token = &parser->tokens[parser->token_count - 1];
     token->value.number = num;
     token->start = parser->pos;
-    parser->pos += (p - start);
+    parser->pos += num_len;
     token->end = parser->pos;
     return 0;
 }
@@ -590,13 +639,10 @@ static int json_parse_literal(json_parser_t *parser, const char *literal, json_t
 {
     size_t len = strlen(literal);
 
-    if(parser->pos + len > parser->length)
+    if(parser->pos + len > parser->length ||
+       strncmp(parser->json + parser->pos, literal, len) != 0)
     {
-        return -1;
-    }
-
-    if(strncmp(parser->json + parser->pos, literal, len))
-    {
+        json_set_error(parser, JSON_ERROR_INVALID_TOKEN);
         return -1;
     }
 
@@ -649,7 +695,7 @@ static int json_parse_value(json_parser_t *parser)
             return json_parse_literal(parser, "null", JSON_TOKEN_NULL);
 
         default:
-            if(c == '-' || isdigit(c) || c == '.')
+            if(c == '-' || isdigit((unsigned char)c) || c == '.')
             {
                 return json_parse_number(parser);
             }
@@ -663,7 +709,7 @@ static int json_parse_value(json_parser_t *parser)
 
 static int json_parse_object(json_parser_t *parser)
 {
-    if(parser->depth >= parser->max_depth)
+    if((size_t)parser->depth >= parser->max_depth)
     {
         json_set_error(parser, JSON_ERROR_NESTING_DEPTH);
         return -1;
@@ -677,16 +723,16 @@ static int json_parse_object(json_parser_t *parser)
         return -1;
     }
 
-    json_token_t *obj_token = &parser->tokens[parser->token_count - 1];
-    obj_token->start = start_pos;
-    obj_token->end = 0;
+    size_t obj_idx = parser->token_count - 1;
+    parser->tokens[obj_idx].start = start_pos;
+    parser->tokens[obj_idx].end = 0;
     parser->pos++; // Skip '{'
     json_skip_whitespace(parser);
 
-    if(parser->json[parser->pos] == '}')
+    if(parser->pos < parser->length && parser->json[parser->pos] == '}')
     {
         parser->pos++;
-        obj_token->end = parser->pos;
+        parser->tokens[obj_idx].end = parser->pos;
         parser->depth--;
         return 0;
     }
@@ -698,14 +744,6 @@ static int json_parse_object(json_parser_t *parser)
         if(parser->pos >= parser->length)
         {
             break;
-        }
-
-        if(parser->json[parser->pos] == '}')
-        {
-            parser->pos++;
-            obj_token->end = parser->pos;
-            parser->depth--;
-            return 0;
         }
 
         if(parser->json[parser->pos] != '"')
@@ -721,7 +759,7 @@ static int json_parse_object(json_parser_t *parser)
 
         json_skip_whitespace(parser);
 
-        if(parser->json[parser->pos++] != ':')
+        if(parser->pos >= parser->length || parser->json[parser->pos++] != ':')
         {
             json_set_error(parser, JSON_ERROR_UNEXPECTED_CHAR);
             return -1;
@@ -736,12 +774,31 @@ static int json_parse_object(json_parser_t *parser)
 
         json_skip_whitespace(parser);
 
-        if(parser->json[parser->pos] == '}')
+        if(parser->pos >= parser->length)
         {
-            continue;
+            break;
         }
 
-        if(parser->json[parser->pos++] != ',')
+        if(parser->json[parser->pos] == '}')
+        {
+            parser->pos++;
+            parser->tokens[obj_idx].end = parser->pos;
+            parser->depth--;
+            return 0;
+        }
+
+        if(parser->json[parser->pos] == ',')
+        {
+            parser->pos++;
+            json_skip_whitespace(parser);
+
+            if(parser->pos >= parser->length || parser->json[parser->pos] == '}')
+            {
+                json_set_error(parser, JSON_ERROR_UNEXPECTED_CHAR);
+                return -1;
+            }
+        }
+        else
         {
             json_set_error(parser, JSON_ERROR_UNEXPECTED_CHAR);
             return -1;
@@ -754,7 +811,7 @@ static int json_parse_object(json_parser_t *parser)
 
 static int json_parse_array(json_parser_t *parser)
 {
-    if(parser->depth >= parser->max_depth)
+    if((size_t)parser->depth >= parser->max_depth)
     {
         json_set_error(parser, JSON_ERROR_NESTING_DEPTH);
         return -1;
@@ -768,16 +825,16 @@ static int json_parse_array(json_parser_t *parser)
         return -1;
     }
 
-    json_token_t *arr_token = &parser->tokens[parser->token_count - 1];
-    arr_token->start = start_pos; // Start at '['
-    arr_token->end = 0;
+    size_t arr_idx = parser->token_count - 1;
+    parser->tokens[arr_idx].start = start_pos; // Start at '['
+    parser->tokens[arr_idx].end = 0;
     parser->pos++; // Skip '['
     json_skip_whitespace(parser);
 
-    if(parser->json[parser->pos] == ']')
+    if(parser->pos < parser->length && parser->json[parser->pos] == ']')
     {
         parser->pos++;
-        arr_token->end = parser->pos;
+        parser->tokens[arr_idx].end = parser->pos;
         parser->depth--;
         return 0;
     }
@@ -791,14 +848,6 @@ static int json_parse_array(json_parser_t *parser)
             break;
         }
 
-        if(parser->json[parser->pos] == ']')
-        {
-            parser->pos++;
-            arr_token->end = parser->pos;
-            parser->depth--;
-            return 0;
-        }
-
         if(json_parse_value(parser))
         {
             return -1;
@@ -806,16 +855,24 @@ static int json_parse_array(json_parser_t *parser)
 
         json_skip_whitespace(parser);
 
+        if(parser->pos >= parser->length)
+        {
+            break;
+        }
+
         if(parser->json[parser->pos] == ']')
         {
-            continue;
+            parser->pos++;
+            parser->tokens[arr_idx].end = parser->pos;
+            parser->depth--;
+            return 0;
         }
         else if(parser->json[parser->pos] == ',')
         {
             parser->pos++;
             json_skip_whitespace(parser);
 
-            if(parser->json[parser->pos] == ']')
+            if(parser->pos >= parser->length || parser->json[parser->pos] == ']')
             {
                 json_set_error(parser, JSON_ERROR_UNEXPECTED_CHAR);
                 return -1;
@@ -834,25 +891,32 @@ static int json_parse_array(json_parser_t *parser)
 
 json_error_t json_parser_parse(json_parser_t *parser)
 {
+    if(!parser)
+    {
+        return JSON_ERROR_INVALID_TOKEN;
+    }
+
+    if(!parser->tokens)
+    {
+        return parser->error != JSON_ERROR_NONE ? parser->error : JSON_ERROR_ALLOCATION_FAILED;
+    }
+
     parser->error = JSON_ERROR_NONE;
     json_skip_whitespace(parser);
 
-    if(parser->pos >= parser->length)
+    if(!parser->json || parser->pos >= parser->length)
     {
-        if(parser->length == 0 || parser->pos == parser->length)
-        {
-            json_set_error(parser, JSON_ERROR_EMPTY_INPUT);
-        }
-        else
-        {
-            json_set_error(parser, JSON_ERROR_INVALID_TOKEN);
-        }
-
+        json_set_error(parser, JSON_ERROR_EMPTY_INPUT);
         return parser->error;
     }
 
     if(json_parse_value(parser) < 0)
     {
+        if(parser->error == JSON_ERROR_NONE)
+        {
+            json_set_error(parser, JSON_ERROR_INVALID_TOKEN);
+        }
+
         return parser->error;
     }
 

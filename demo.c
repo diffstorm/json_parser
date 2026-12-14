@@ -12,7 +12,6 @@
 
 #include <stdio.h>
 #include <string.h>
-#define JSON_PARSER_IMPLEMENTATION
 #include "json_parser.h"
 
 int main()

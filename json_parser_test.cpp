@@ -338,6 +338,72 @@ TEST_F(JsonParserTest, ValidComplexStructure)
     ASSERT_GE(count, 10); // Verify token count matches structure
 }
 
+// Regression test: object/array token realloc must not use-after-free obj_token/arr_token
+TEST_F(JsonParserTest, TokenReallocPreservesContainerEndOffsets)
+{
+    std::string json = "{\"items\":[";
+    for(int i = 0; i < 200; ++i)
+    {
+        if(i > 0) json += ",";
+        json += std::to_string(i);
+    }
+    json += "]}";
+    json_parser_init(&parser, json.data(), json.size());
+    ASSERT_EQ(json_parser_parse(&parser), JSON_ERROR_NONE);
+    size_t count = 0;
+    const json_token_t *tokens = json_get_tokens(&parser, &count);
+    ASSERT_EQ(count, 203u); // root object + "items" + array + 200 numbers
+    EXPECT_EQ(tokens[0].type, JSON_TOKEN_OBJECT);
+    EXPECT_EQ(tokens[0].end, json.size());
+    EXPECT_EQ(tokens[2].type, JSON_TOKEN_ARRAY);
+    EXPECT_EQ(tokens[2].end, json.size() - 1);
+}
+
+// Regression test: truncated inputs and trailing object comma
+TEST(JsonParserStandaloneTest, TruncatedInputsAndTrailingObjectComma)
+{
+    const char *bad_inputs[] = {
+        "{",
+        "[",
+        "{\"a\"",
+        "{\"a\":",
+        "{\"a\":1",
+        "{\"a\":1,",
+        "{\"a\":1,}",
+        "[1",
+        "[1,",
+        "tru",
+        "fals",
+        "nul",
+        "-",
+        "1.",
+        "1e",
+        "1e+"
+    };
+    for(const char *input : bad_inputs)
+    {
+        json_parser_t p;
+        json_parser_init(&p, input, strlen(input));
+        EXPECT_NE(json_parser_parse(&p), JSON_ERROR_NONE) << "Expected error for: " << input;
+        json_parser_free(&p);
+    }
+}
+
+// Regression test: non-NUL-terminated number slice and empty input error string
+TEST_F(JsonParserTest, NonNullTerminatedNumberAndErrorString)
+{
+    const char buf[] = {'1', '2', '3', '9', '9'}; // Parse only first 3 bytes ("123")
+    json_parser_init(&parser, buf, 3);
+    ASSERT_EQ(json_parser_parse(&parser), JSON_ERROR_NONE);
+    size_t count = 0;
+    const json_token_t *tokens = json_get_tokens(&parser, &count);
+    ASSERT_EQ(count, 1u);
+    EXPECT_EQ(tokens[0].type, JSON_TOKEN_NUMBER);
+    EXPECT_DOUBLE_EQ(tokens[0].value.number, 123.0);
+
+    EXPECT_STRNE(json_error_string(JSON_ERROR_EMPTY_INPUT), "Unknown error");
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
